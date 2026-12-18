@@ -1,0 +1,620 @@
+name: Build Android APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK packages
+        run: sdkmanager "platforms;android-34" "build-tools;34.0.0"
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.10.2"
+
+      - name: Generate project files
+        run: |
+          set -e
+          mkdir -p app/src/main/java/com/example/genshinmap app/src/main/res/drawable
+
+          cat > settings.gradle.kts <<'EOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "GenshinMapOverlay"
+          include(":app")
+          EOF
+
+          cat > build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF
+
+          cat > gradle.properties <<'EOF'
+          org.gradle.jvmargs=-Xmx3g -Dfile.encoding=UTF-8
+          android.nonTransitiveRClass=true
+          kotlin.code.style=official
+          EOF
+
+          cat > app/build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.example.genshinmap"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "com.example.genshinmap"
+                  minSdk = 26
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+
+              buildTypes {
+                  release {
+                      isMinifyEnabled = false
+                  }
+              }
+
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions {
+                  jvmTarget = "17"
+              }
+          }
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+              <application
+                  android:allowBackup="false"
+                  android:icon="@drawable/ic_launcher"
+                  android:label="Genshin Map Overlay"
+                  android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <service
+                      android:name=".OverlayService"
+                      android:exported="false"
+                      android:foregroundServiceType="specialUse">
+                      <property
+                          android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                          android:value="floating map overlay" />
+                  </service>
+              </application>
+          </manifest>
+          EOF
+
+          cat > app/src/main/res/drawable/ic_launcher.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="108dp"
+              android:height="108dp"
+              android:viewportWidth="108"
+              android:viewportHeight="108">
+              <path
+                  android:fillColor="#1E2327"
+                  android:pathData="M0,0h108v108h-108z" />
+              <path
+                  android:fillColor="#38BDF8"
+                  android:pathData="M54,24 L78,84 L54,70 L30,84 Z" />
+          </vector>
+          EOF
+
+          cat > app/src/main/java/com/example/genshinmap/MainActivity.kt <<'EOF'
+          package com.example.genshinmap
+
+          import android.Manifest
+          import android.app.Activity
+          import android.content.Intent
+          import android.net.Uri
+          import android.os.Build
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.widget.Button
+          import android.widget.LinearLayout
+          import android.widget.TextView
+          import android.widget.Toast
+
+          class MainActivity : Activity() {
+
+              private lateinit var status: TextView
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  val pad = (20 * resources.displayMetrics.density).toInt()
+
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(pad, pad, pad, pad)
+                  }
+                  root.addView(TextView(this).apply {
+                      text = "Genshin Map Overlay"
+                      textSize = 24f
+                  })
+                  status = TextView(this).apply {
+                      textSize = 15f
+                      setPadding(0, pad / 2, 0, pad / 2)
+                  }
+                  root.addView(status)
+                  root.addView(button("1. Grant overlay permission") { openOverlaySettings() })
+                  root.addView(button("2. Start floating map") { startOverlay() })
+                  root.addView(button("Stop floating map") {
+                      stopService(Intent(this, OverlayService::class.java))
+                  })
+                  setContentView(root)
+
+                  if (Build.VERSION.SDK_INT >= 33) {
+                      requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
+                  }
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  status.text = if (Settings.canDrawOverlays(this)) {
+                      "Overlay permission: granted"
+                  } else {
+                      "Overlay permission: NOT granted yet"
+                  }
+              }
+
+              private fun button(label: String, onClick: () -> Unit) = Button(this).apply {
+                  text = label
+                  isAllCaps = false
+                  setOnClickListener { onClick() }
+              }
+
+              private fun openOverlaySettings() {
+                  startActivity(
+                      Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName"))
+                  )
+              }
+
+              private fun startOverlay() {
+                  if (!Settings.canDrawOverlays(this)) {
+                      Toast.makeText(this, "Grant overlay permission first", Toast.LENGTH_LONG).show()
+                      openOverlaySettings()
+                      return
+                  }
+                  startForegroundService(Intent(this, OverlayService::class.java))
+                  Toast.makeText(this, "Floating map started. Open Genshin now.", Toast.LENGTH_SHORT).show()
+                  moveTaskToBack(true)
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/example/genshinmap/OverlayService.kt <<'EOF'
+          package com.example.genshinmap
+
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.PendingIntent
+          import android.app.Service
+          import android.content.Intent
+          import android.content.pm.ServiceInfo
+          import android.graphics.Color
+          import android.graphics.PixelFormat
+          import android.graphics.drawable.GradientDrawable
+          import android.os.Build
+          import android.os.IBinder
+          import android.provider.Settings
+          import android.view.Gravity
+          import android.view.MotionEvent
+          import android.view.View
+          import android.view.ViewGroup
+          import android.view.WindowManager
+          import android.webkit.CookieManager
+          import android.webkit.WebChromeClient
+          import android.webkit.WebView
+          import android.webkit.WebViewClient
+          import android.widget.FrameLayout
+          import android.widget.LinearLayout
+          import android.widget.TextView
+          import kotlin.math.abs
+
+          class OverlayService : Service() {
+
+              companion object {
+                  const val ACTION_STOP = "com.example.genshinmap.STOP"
+                  const val MAP_URL = "https://act.hoyolab.com/ys/app/interactive-map/index.html#/map/2"
+                  private const val CHANNEL_ID = "overlay"
+                  private const val NOTIF_ID = 1
+              }
+
+              private lateinit var wm: WindowManager
+              private lateinit var panelParams: WindowManager.LayoutParams
+              private lateinit var bubbleParams: WindowManager.LayoutParams
+
+              private var panel: LinearLayout? = null
+              private var bubble: TextView? = null
+              private var web: WebView? = null
+
+              private var panelAttached = false
+              private var bubbleAttached = false
+              private var keyboardMode = false
+              private var alphaIndex = 0
+              private val alphaSteps = floatArrayOf(1f, 0.75f, 0.5f, 0.3f)
+
+              override fun onBind(intent: Intent?): IBinder? = null
+
+              override fun onCreate() {
+                  super.onCreate()
+                  wm = getSystemService(WINDOW_SERVICE) as WindowManager
+              }
+
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  if (intent?.action == ACTION_STOP) {
+                      stopSelf()
+                      return START_NOT_STICKY
+                  }
+                  startAsForeground()
+                  if (!Settings.canDrawOverlays(this)) {
+                      stopSelf()
+                      return START_NOT_STICKY
+                  }
+                  if (panel == null) {
+                      buildPanel()
+                      buildBubble()
+                      showPanel()
+                  }
+                  return START_NOT_STICKY
+              }
+
+              override fun onDestroy() {
+                  safeRemove(panel)
+                  safeRemove(bubble)
+                  panelAttached = false
+                  bubbleAttached = false
+                  web?.let {
+                      (it.parent as? ViewGroup)?.removeView(it)
+                      it.destroy()
+                  }
+                  web = null
+                  super.onDestroy()
+              }
+
+              // ---- foreground notification ----
+
+              private fun startAsForeground() {
+                  val nm = getSystemService(NotificationManager::class.java)
+                  nm.createNotificationChannel(
+                      NotificationChannel(CHANNEL_ID, "Floating map", NotificationManager.IMPORTANCE_LOW)
+                  )
+                  val stopIntent = PendingIntent.getService(
+                      this, 0,
+                      Intent(this, OverlayService::class.java).setAction(ACTION_STOP),
+                      PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+                  )
+                  val notification = Notification.Builder(this, CHANNEL_ID)
+                      .setSmallIcon(android.R.drawable.ic_menu_mapmode)
+                      .setContentTitle("Floating map is running")
+                      .setContentText("Tap Stop to close it")
+                      .addAction(Notification.Action.Builder(0, "Stop", stopIntent).build())
+                      .setOngoing(true)
+                      .build()
+                  if (Build.VERSION.SDK_INT >= 34) {
+                      startForeground(NOTIF_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+                  } else {
+                      startForeground(NOTIF_ID, notification)
+                  }
+              }
+
+              // ---- windows ----
+
+              private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
+              private fun newParams(w: Int, h: Int): WindowManager.LayoutParams =
+                  WindowManager.LayoutParams(
+                      w, h,
+                      WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                          WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+                      PixelFormat.TRANSLUCENT
+                  ).apply { gravity = Gravity.TOP or Gravity.START }
+
+              private fun buildPanel() {
+                  panelParams = newParams(dp(380), dp(280)).apply {
+                      x = dp(24)
+                      y = dp(24)
+                  }
+
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setBackgroundColor(Color.parseColor("#202020"))
+                  }
+
+                  val bar = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      gravity = Gravity.CENTER_VERTICAL
+                      setBackgroundColor(Color.parseColor("#333333"))
+                  }
+                  val title = TextView(this).apply {
+                      text = "  Genshin Map  (drag here)"
+                      setTextColor(Color.WHITE)
+                      textSize = 13f
+                      gravity = Gravity.CENTER_VERTICAL
+                  }
+                  bar.addView(title, LinearLayout.LayoutParams(0, dp(36), 1f))
+                  bar.addView(barButton("\u21BB") { web?.reload() })
+                  bar.addView(barButton("\u2328") { toggleKeyboard() })
+                  bar.addView(barButton("\u25D0") { cycleAlpha() })
+                  bar.addView(barButton("\u2013") { minimize() })
+                  bar.addView(barButton("\u2715") { stopSelf() })
+                  root.addView(
+                      bar,
+                      LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(36))
+                  )
+
+                  val webView = createWebView()
+                  web = webView
+
+                  val content = FrameLayout(this)
+                  content.addView(
+                      webView,
+                      FrameLayout.LayoutParams(
+                          ViewGroup.LayoutParams.MATCH_PARENT,
+                          ViewGroup.LayoutParams.MATCH_PARENT
+                      )
+                  )
+                  val handle = TextView(this).apply {
+                      text = "\u25E2"
+                      setTextColor(Color.WHITE)
+                      textSize = 16f
+                      gravity = Gravity.CENTER
+                      setBackgroundColor(Color.parseColor("#88000000"))
+                  }
+                  content.addView(
+                      handle,
+                      FrameLayout.LayoutParams(dp(40), dp(40), Gravity.BOTTOM or Gravity.END)
+                  )
+                  root.addView(
+                      content,
+                      LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+                  )
+
+                  attachDrag(title, panelParams, root, onTap = null)
+                  attachResize(handle, root)
+                  panel = root
+              }
+
+              private fun buildBubble() {
+                  bubbleParams = newParams(dp(48), dp(48)).apply {
+                      x = dp(8)
+                      y = dp(120)
+                  }
+                  val b = TextView(this).apply {
+                      text = "\uD83D\uDDFA"
+                      textSize = 22f
+                      gravity = Gravity.CENTER
+                      background = GradientDrawable().apply {
+                          shape = GradientDrawable.OVAL
+                          setColor(Color.parseColor("#CC1E2327"))
+                          setStroke(dp(2), Color.parseColor("#38BDF8"))
+                      }
+                  }
+                  attachDrag(b, bubbleParams, b, onTap = { restore() })
+                  bubble = b
+              }
+
+              private fun createWebView(): WebView {
+                  val w = WebView(this)
+                  w.settings.apply {
+                      javaScriptEnabled = true
+                      domStorageEnabled = true
+                      loadWithOverviewMode = true
+                      useWideViewPort = true
+                      setSupportZoom(true)
+                      builtInZoomControls = true
+                      displayZoomControls = false
+                  }
+                  CookieManager.getInstance().setAcceptCookie(true)
+                  CookieManager.getInstance().setAcceptThirdPartyCookies(w, true)
+                  w.webViewClient = WebViewClient()
+                  w.webChromeClient = WebChromeClient()
+                  w.setBackgroundColor(Color.BLACK)
+                  w.loadUrl(MAP_URL)
+                  return w
+              }
+
+              private fun barButton(label: String, onClick: () -> Unit): TextView =
+                  TextView(this).apply {
+                      text = label
+                      setTextColor(Color.WHITE)
+                      textSize = 16f
+                      gravity = Gravity.CENTER
+                      layoutParams = LinearLayout.LayoutParams(dp(40), dp(36))
+                      setOnClickListener { onClick() }
+                  }
+
+              // ---- touch handling ----
+
+              private fun attachDrag(
+                  handle: View,
+                  p: WindowManager.LayoutParams,
+                  target: View,
+                  onTap: (() -> Unit)?
+              ) {
+                  var startX = 0
+                  var startY = 0
+                  var touchX = 0f
+                  var touchY = 0f
+                  var moved = false
+                  handle.setOnTouchListener { _, e ->
+                      when (e.actionMasked) {
+                          MotionEvent.ACTION_DOWN -> {
+                              startX = p.x
+                              startY = p.y
+                              touchX = e.rawX
+                              touchY = e.rawY
+                              moved = false
+                          }
+                          MotionEvent.ACTION_MOVE -> {
+                              val dx = e.rawX - touchX
+                              val dy = e.rawY - touchY
+                              if (abs(dx) > dp(6) || abs(dy) > dp(6)) moved = true
+                              p.x = startX + dx.toInt()
+                              p.y = startY + dy.toInt()
+                              wm.updateViewLayout(target, p)
+                          }
+                          MotionEvent.ACTION_UP -> {
+                              if (!moved) onTap?.invoke()
+                          }
+                      }
+                      true
+                  }
+              }
+
+              private fun attachResize(handle: View, target: View) {
+                  var startW = 0
+                  var startH = 0
+                  var touchX = 0f
+                  var touchY = 0f
+                  handle.setOnTouchListener { _, e ->
+                      when (e.actionMasked) {
+                          MotionEvent.ACTION_DOWN -> {
+                              startW = panelParams.width
+                              startH = panelParams.height
+                              touchX = e.rawX
+                              touchY = e.rawY
+                          }
+                          MotionEvent.ACTION_MOVE -> {
+                              panelParams.width =
+                                  (startW + (e.rawX - touchX)).toInt().coerceAtLeast(dp(220))
+                              panelParams.height =
+                                  (startH + (e.rawY - touchY)).toInt().coerceAtLeast(dp(160))
+                              wm.updateViewLayout(target, panelParams)
+                          }
+                      }
+                      true
+                  }
+              }
+
+              // ---- actions ----
+
+              private fun showPanel() {
+                  val p = panel ?: return
+                  if (!panelAttached) {
+                      wm.addView(p, panelParams)
+                      panelAttached = true
+                  }
+              }
+
+              private fun minimize() {
+                  val p = panel ?: return
+                  val b = bubble ?: return
+                  if (panelAttached) {
+                      wm.removeView(p)
+                      panelAttached = false
+                  }
+                  if (!bubbleAttached) {
+                      wm.addView(b, bubbleParams)
+                      bubbleAttached = true
+                  }
+              }
+
+              private fun restore() {
+                  val b = bubble ?: return
+                  if (bubbleAttached) {
+                      wm.removeView(b)
+                      bubbleAttached = false
+                  }
+                  showPanel()
+              }
+
+              private fun cycleAlpha() {
+                  alphaIndex = (alphaIndex + 1) % alphaSteps.size
+                  panel?.alpha = alphaSteps[alphaIndex]
+              }
+
+              // Window is not focusable by default so the game keeps its input.
+              // Turn keyboard mode on only when you need to type in the map's search box.
+              private fun toggleKeyboard() {
+                  val p = panel ?: return
+                  keyboardMode = !keyboardMode
+                  panelParams.flags = if (keyboardMode) {
+                      panelParams.flags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE.inv()
+                  } else {
+                      panelParams.flags or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                  }
+                  wm.updateViewLayout(p, panelParams)
+                  if (keyboardMode) web?.requestFocus()
+              }
+
+              private fun safeRemove(v: View?) {
+                  if (v == null) return
+                  try {
+                      wm.removeView(v)
+                  } catch (_: Exception) {
+                  }
+              }
+          }
+          EOF
+
+          echo "Generated files:"
+          find . -type f \( -name '*.kt' -o -name '*.kts' -o -name '*.xml' -o -name '*.properties' \) -not -path './.git/*' | sort
+
+      - name: Build debug APK
+        run: gradle assembleDebug --stacktrace --no-daemon
+
+      - name: Upload APK as artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: genshin-map-overlay-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
+
+      - name: Publish APK to Releases (direct download on phone)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: Build ${{ github.run_number }}
+          files: app/build/outputs/apk/debug/app-debug.apk
