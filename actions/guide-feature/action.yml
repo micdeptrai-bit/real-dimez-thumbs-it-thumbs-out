@@ -1,0 +1,1071 @@
+name: Guide image feature (ảnh hướng dẫn)
+description: >-
+  Adds the "ảnh hướng dẫn" card (HoYoLAB pin screenshot + hint for the chosen target) to the
+  generated Android project. Run it right after the project files are generated.
+
+runs:
+  using: composite
+  steps:
+    - name: Write guide sources (GuideLogic / GuideRepo / GuideCard)
+      shell: bash
+      run: |
+        set -e
+        D=app/src/main/java/com/example/genshinmap
+        mkdir -p "$D"
+        cat > "$D/GuideLogic.kt" <<'EOF_GHA'
+        package com.example.genshinmap
+
+        import java.util.Locale
+
+        /**
+         * Pure helpers for the "ảnh hướng dẫn" (guide image) card. No Android classes on purpose, so they
+         * can be unit-tested on a plain JVM. Ported from upstream gh-net `pin_guide.rs`
+         * (clean_guide_text, is_allowed_image_url, resized_image_url).
+         */
+        object GuideLogic {
+            const val IMAGE_RESIZE_QS = "x-oss-process=image/resize,w_960"
+
+            /** Only official HoYoLAB / HoYoverse / miHoYo hosts may serve guide images (SSRF guard). */
+            private val ALLOWED_IMAGE_DOMAINS = listOf("hoyoverse.com", "hoyolab.com", "mihoyo.com")
+
+            // ---------- text ----------
+
+            /** Strips HoYoLAB rich-text markup down to plain multi-line text. */
+            fun cleanText(raw: String): String {
+                if (raw.isEmpty()) return ""
+                val sb = StringBuilder(raw.length)
+                var i = 0
+                while (i < raw.length) {
+                    val lt = raw.indexOf('<', i)
+                    if (lt < 0) {
+                        sb.append(raw, i, raw.length)
+                        break
+                    }
+                    sb.append(raw, i, lt)
+                    val gt = raw.indexOf('>', lt + 1)
+                    if (gt < 0) {
+                        sb.append(raw, lt, raw.length)
+                        break
+                    }
+                    if (isBreakTag(raw.substring(lt + 1, gt))) sb.append('\n')
+                    i = gt + 1
+                }
+                val ws = Regex("[\\s\\u00A0]+")
+                return unescapeHtml(sb.toString())
+                    .replace("\r", "")
+                    .split('\n')
+                    .map { line -> line.split(ws).filter { it.isNotEmpty() }.joinToString(" ") }
+                    .filter { it.isNotEmpty() }
+                    .joinToString("\n")
+                    .trim()
+            }
+
+            private fun isBreakTag(inner: String): Boolean {
+                val t = inner.trim()
+                if (t.startsWith("/")) return t.substring(1).trim().equals("p", ignoreCase = true)
+                val core = (if (t.endsWith("/")) t.dropLast(1) else t).trim()
+                return core.equals("br", ignoreCase = true)
+            }
+
+            private fun unescapeHtml(input: String): String {
+                val out = StringBuilder(input.length)
+                var i = 0
+                while (i < input.length) {
+                    val amp = input.indexOf('&', i)
+                    if (amp < 0) {
+                        out.append(input, i, input.length)
+                        break
+                    }
+                    out.append(input, i, amp)
+                    val semi = input.indexOf(';', amp + 1)
+                    // Limit the entity length so a stray '&' can't swallow whole paragraphs.
+                    if (semi > amp + 1 && semi - amp - 1 <= 12) {
+                        val decoded = decodeEntity(input.substring(amp + 1, semi))
+                        if (decoded != null) {
+                            out.append(decoded)
+                            i = semi + 1
+                            continue
+                        }
+                    }
+                    out.append('&')
+                    i = amp + 1
+                }
+                return out.toString()
+            }
+
+            private fun decodeEntity(e: String): String? {
+                when (e) {
+                    "amp" -> return "&"
+                    "lt" -> return "<"
+                    "gt" -> return ">"
+                    "quot" -> return "\""
+                    "apos" -> return "'"
+                    "nbsp" -> return " "
+                }
+                if (e.startsWith("#")) {
+                    val cp = if (e.startsWith("#x") || e.startsWith("#X")) {
+                        e.substring(2).toIntOrNull(16)
+                    } else {
+                        e.substring(1).toIntOrNull()
+                    } ?: return null
+                    if (!Character.isValidCodePoint(cp)) return null
+                    return String(Character.toChars(cp))
+                }
+                return null
+            }
+
+            // ---------- image URLs ----------
+
+            private fun hostAllowed(host: String): Boolean {
+                if (host.isEmpty() || host.startsWith('.') || host.endsWith('.') || host.contains("..")) return false
+                if (!host.all { it in 'a'..'z' || it in '0'..'9' || it == '-' || it == '.' }) return false
+                return ALLOWED_IMAGE_DOMAINS.any { d -> host == d || host.endsWith(".$d") }
+            }
+
+            /** True iff [url] is a plain HTTPS URL on an official HoYoLAB / HoYoverse / miHoYo host. */
+            fun isAllowedImageUrl(url: String): Boolean {
+                val t = url.trim()
+                if (t.isEmpty() || t.any { it.isISOControl() || it.isWhitespace() }) return false
+                if (!t.startsWith("https://")) return false
+                val rest = t.substring("https://".length)
+                var end = rest.indexOfAny(charArrayOf('/', '?', '#'))
+                if (end < 0) end = rest.length
+                val authority = rest.substring(0, end).lowercase(Locale.ROOT)
+                if (authority.isEmpty() || authority.contains('@') || authority.contains(':') || authority.contains('\\')) {
+                    return false
+                }
+                return hostAllowed(authority)
+            }
+
+            /** Adds HoYoLAB's server-side resize query (w_960) so phones don't download full-size PNGs. */
+            fun resizedImageUrl(url: String): String {
+                if (url.isEmpty() || url.contains("x-oss-process")) return url
+                val sp = url.indexOf("://")
+                if (sp < 0) return url
+                val after = url.substring(sp + 3)
+                var end = after.indexOfAny(charArrayOf('/', '?', '#'))
+                if (end < 0) end = after.length
+                val host = after.substring(0, end).substringBefore(':').lowercase(Locale.ROOT)
+                if (!hostAllowed(host)) return url
+                val hasQuery = after.substringBefore('#').contains('?')
+                return url + (if (hasQuery) "&" else "?") + IMAGE_RESIZE_QS
+            }
+
+            // ---------- nearest pins ----------
+
+            /**
+             * Indices (into [xs]/[ys]) of the pins within [radius] of the target, nearest first, at most
+             * [max]. HoYoLAB web coordinates: lat = y_pos, lng = x_pos; 1 unit is shown as 1 m in the HUD.
+             */
+            fun nearest(xs: FloatArray, ys: FloatArray, n: Int, lat: Double, lng: Double, radius: Double, max: Int): IntArray {
+                val r2 = radius * radius
+                val idx = ArrayList<Int>()
+                val d2s = ArrayList<Double>()
+                for (i in 0 until n) {
+                    val dx = xs[i] - lng
+                    val dy = ys[i] - lat
+                    val d2 = dx * dx + dy * dy
+                    if (d2 > r2) continue
+                    // insertion into a small sorted list (max is tiny)
+                    var pos = d2s.size
+                    while (pos > 0 && d2s[pos - 1] > d2) pos--
+                    if (pos >= max) continue
+                    idx.add(pos, i)
+                    d2s.add(pos, d2)
+                    if (idx.size > max) {
+                        idx.removeAt(idx.size - 1)
+                        d2s.removeAt(d2s.size - 1)
+                    }
+                }
+                return idx.toIntArray()
+            }
+        }
+        EOF_GHA
+
+        cat > "$D/GuideRepo.kt" <<'EOF_GHA'
+        package com.example.genshinmap
+
+        import android.content.Context
+        import android.graphics.Bitmap
+        import android.graphics.BitmapFactory
+        import android.util.JsonReader
+        import android.util.JsonToken
+        import org.json.JSONObject
+        import java.io.BufferedReader
+        import java.io.File
+        import java.io.FileInputStream
+        import java.io.FileOutputStream
+        import java.io.IOException
+        import java.io.InputStream
+        import java.io.InputStreamReader
+        import java.net.HttpURLConnection
+        import java.net.URL
+        import java.net.URLEncoder
+
+        /**
+         * Data side of the guide-image card:
+         *  1. the public HoYoLAB point list of Teyvat (id + position), cached on disk, to find the pins
+         *     near the chosen target;
+         *  2. `point/info` per pin (description + screenshot URL, same endpoint the engine's `pin_guide.rs`
+         *     uses) and the screenshot itself.
+         * All functions here block: call them from a worker thread.
+         */
+        object GuideRepo {
+            private const val TAG = "Guide"
+            const val MAP_ID = 2
+
+            private const val API_BASE = "https://sg-public-api.hoyolab.com/common/map_user/ys_obc"
+            private const val API_BASE_STATIC = "https://sg-public-api-static.hoyolab.com/common/map_user/ys_obc"
+            private const val USER_AGENT = "Mozilla/5.0 (Linux; Android 14) GenshinHelper"
+
+            private const val POINTS_TTL_MS = 3L * 24 * 3600 * 1000
+            private const val MAX_POINTS_BYTES = 80L * 1024 * 1024
+            private const val MAX_JSON_BYTES = 512 * 1024
+            private const val MAX_IMAGE_BYTES = 16 * 1024 * 1024
+            private const val MAX_CACHED_GUIDES = 8
+
+            class Points(val ids: Array<String>, val xs: FloatArray, val ys: FloatArray) {
+                val size: Int get() = ids.size
+            }
+
+            class Guide(
+                val pointId: String,
+                val name: String,
+                val desc: String,
+                val imageUrl: String,
+                val bitmap: Bitmap?,
+                val ok: Boolean
+            ) {
+                val hasContent: Boolean get() = bitmap != null || desc.isNotEmpty()
+            }
+
+            @Volatile
+            private var points: Points? = null
+
+            private val guideCache = object : LinkedHashMap<String, Guide>(16, 0.75f, true) {
+                override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Guide>?): Boolean =
+                    size > MAX_CACHED_GUIDES
+            }
+
+            // ------------------------------------------------------------------ point list
+
+            /** Loads (downloading if needed) the Teyvat point list. Returns null when nothing is available. */
+            fun ensurePoints(ctx: Context, progress: (String) -> Unit): Points? {
+                points?.let { return it }
+                synchronized(this) {
+                    points?.let { return it }
+                    val dir = File(ctx.filesDir, "guide").apply { mkdirs() }
+                    val cache = File(dir, "points_$MAP_ID.json")
+                    val fresh = cache.isFile && System.currentTimeMillis() - cache.lastModified() < POINTS_TTL_MS
+                    var result: Points? = null
+
+                    if (!fresh) {
+                        progress("Đang tải danh sách ghim (lần đầu, vài MB)…")
+                        val tmp = File(dir, "points_$MAP_ID.tmp")
+                        for (base in listOf(API_BASE, API_BASE_STATIC)) {
+                            try {
+                                downloadToFile("$base/v1/map/point/list?map_id=$MAP_ID&app_sn=ys_obc&lang=en-us", tmp)
+                                val p = parsePoints(tmp)
+                                if (p.size > 0) {
+                                    tmp.copyTo(cache, overwrite = true)
+                                    result = p
+                                    break
+                                }
+                            } catch (t: Throwable) {
+                                AppLog.e(TAG, "point list from $base", t)
+                            }
+                        }
+                        tmp.delete()
+                    }
+                    if (result == null && cache.isFile) {
+                        progress("Đang đọc danh sách ghim…")
+                        result = try {
+                            parsePoints(cache)
+                        } catch (t: Throwable) {
+                            AppLog.e(TAG, "parse cached point list", t)
+                            null
+                        }
+                    }
+                    points = result
+                    AppLog.d(TAG, "points loaded: " + (result?.size ?: -1))
+                    return result
+                }
+            }
+
+            private class Buf {
+                val ids = ArrayList<String>()
+                var xs = FloatArray(4096)
+                var ys = FloatArray(4096)
+                fun add(id: String, x: Float, y: Float) {
+                    val n = ids.size
+                    if (n == xs.size) {
+                        xs = xs.copyOf(n * 2)
+                        ys = ys.copyOf(n * 2)
+                    }
+                    xs[n] = x
+                    ys[n] = y
+                    ids.add(id)
+                }
+            }
+
+            private fun parsePoints(f: File): Points {
+                val buf = Buf()
+                var retcode = 0
+                JsonReader(BufferedReader(InputStreamReader(FileInputStream(f), "UTF-8"), 1 shl 16)).use { r ->
+                    r.beginObject()
+                    while (r.hasNext()) {
+                        when (r.nextName()) {
+                            "retcode" -> retcode = if (r.peek() == JsonToken.NUMBER) r.nextInt() else { r.skipValue(); 0 }
+                            "data" -> readData(r, buf)
+                            else -> r.skipValue()
+                        }
+                    }
+                    r.endObject()
+                }
+                if (retcode != 0) throw IOException("retcode=$retcode")
+                val n = buf.ids.size
+                return Points(buf.ids.toTypedArray(), buf.xs.copyOf(n), buf.ys.copyOf(n))
+            }
+
+            private fun readData(r: JsonReader, buf: Buf) {
+                if (r.peek() != JsonToken.BEGIN_OBJECT) {
+                    r.skipValue()
+                    return
+                }
+                r.beginObject()
+                while (r.hasNext()) {
+                    if (r.nextName() == "point_list" && r.peek() == JsonToken.BEGIN_ARRAY) {
+                        r.beginArray()
+                        while (r.hasNext()) readPoint(r, buf)
+                        r.endArray()
+                    } else {
+                        r.skipValue()
+                    }
+                }
+                r.endObject()
+            }
+
+            private fun readPoint(r: JsonReader, buf: Buf) {
+                if (r.peek() != JsonToken.BEGIN_OBJECT) {
+                    r.skipValue()
+                    return
+                }
+                var id = ""
+                var x = Double.NaN
+                var y = Double.NaN
+                r.beginObject()
+                while (r.hasNext()) {
+                    when (r.nextName()) {
+                        "id" -> id = readText(r)
+                        "x_pos" -> x = readNum(r)
+                        "y_pos" -> y = readNum(r)
+                        else -> r.skipValue()
+                    }
+                }
+                r.endObject()
+                if (id.isNotEmpty() && x.isFinite() && y.isFinite()) buf.add(id, x.toFloat(), y.toFloat())
+            }
+
+            private fun readText(r: JsonReader): String = when (r.peek()) {
+                JsonToken.STRING, JsonToken.NUMBER -> r.nextString().trim()
+                else -> { r.skipValue(); "" }
+            }
+
+            private fun readNum(r: JsonReader): Double = when (r.peek()) {
+                JsonToken.NUMBER -> r.nextDouble()
+                JsonToken.STRING -> r.nextString().toDoubleOrNull() ?: Double.NaN
+                else -> { r.skipValue(); Double.NaN }
+            }
+
+            // ------------------------------------------------------------------ per-pin guide
+
+            fun fetchGuide(pointId: String, lang: String): Guide {
+                val key = "$lang|$pointId"
+                synchronized(guideCache) { guideCache[key]?.let { return it } }
+                val g = fetchGuideNet(pointId, lang)
+                if (g.ok) synchronized(guideCache) { guideCache[key] = g }
+                return g
+            }
+
+            private class Info(val name: String, val desc: String, val img: String)
+
+            private fun fetchInfo(pointId: String, lang: String): Info? {
+                return try {
+                    val url = "$API_BASE/v1/map/point/info?map_id=$MAP_ID&point_id=" +
+                        URLEncoder.encode(pointId, "UTF-8") + "&app_sn=ys_obc&lang=$lang"
+                    val root = JSONObject(String(httpGet(url, MAX_JSON_BYTES), Charsets.UTF_8))
+                    if (root.optInt("retcode", -1) != 0) return null
+                    val info = root.optJSONObject("data")?.optJSONObject("info") ?: return null
+                    var img = info.optString("img", "").trim()
+                    if (!GuideLogic.isAllowedImageUrl(img)) img = ""
+                    if (img.isEmpty()) {
+                        val arr = info.optJSONArray("url_list")
+                        if (arr != null) {
+                            for (i in 0 until arr.length()) {
+                                val item = arr.opt(i)
+                                val cand = when (item) {
+                                    is String -> item.trim()
+                                    is JSONObject -> listOf("url", "src", "img")
+                                        .map { k -> item.optString(k, "").trim() }
+                                        .firstOrNull { s -> s.isNotEmpty() } ?: ""
+                                    else -> ""
+                                }
+                                if (GuideLogic.isAllowedImageUrl(cand)) {
+                                    img = cand
+                                    break
+                                }
+                            }
+                        }
+                    }
+                    Info(
+                        GuideLogic.cleanText(info.optString("name", "")),
+                        GuideLogic.cleanText(info.optString("content", "")),
+                        img
+                    )
+                } catch (t: Throwable) {
+                    AppLog.e(TAG, "point/info $pointId $lang", t)
+                    null
+                }
+            }
+
+            private fun fetchGuideNet(pointId: String, lang: String): Guide {
+                val primary = fetchInfo(pointId, lang) ?: return Guide(pointId, "", "", "", null, false)
+                var name = primary.name
+                var desc = primary.desc
+                var img = primary.img
+                // Same fallback tiers as upstream: requested language, then English for missing text/image,
+                // then the language-neutral image URL from the zh/ja records (never their text).
+                if ((desc.isEmpty() || img.isEmpty()) && lang != "en-us") {
+                    fetchInfo(pointId, "en-us")?.let { en ->
+                        if (desc.isEmpty()) desc = en.desc
+                        if (name.isEmpty()) name = en.name
+                        if (img.isEmpty()) img = en.img
+                    }
+                }
+                if (img.isEmpty()) {
+                    for (l in listOf("zh-cn", "ja-jp")) {
+                        if (l == lang) continue
+                        val alt = fetchInfo(pointId, l)
+                        if (alt != null && alt.img.isNotEmpty()) {
+                            img = alt.img
+                            break
+                        }
+                    }
+                }
+                val bmp = if (img.isNotEmpty()) downloadBitmap(img) else null
+                return Guide(pointId, name, desc, img, bmp, true)
+            }
+
+            private fun downloadBitmap(url: String): Bitmap? {
+                return try {
+                    val b = httpGet(GuideLogic.resizedImageUrl(url), MAX_IMAGE_BYTES)
+                    val o = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                    BitmapFactory.decodeByteArray(b, 0, b.size, o)
+                    if (o.outWidth <= 0 || o.outHeight <= 0) return null
+                    var s = 1
+                    while (o.outWidth / s > 1400 || o.outHeight / s > 1400) s *= 2
+                    BitmapFactory.decodeByteArray(b, 0, b.size, BitmapFactory.Options().apply { inSampleSize = s })
+                } catch (t: Throwable) {
+                    AppLog.e(TAG, "image $url", t)
+                    null
+                }
+            }
+
+            // ------------------------------------------------------------------ http
+
+            /** Opens [url] and returns the connection with HTTP 200. Redirects stay on official hosts only. */
+            private fun openOk(url: String): HttpURLConnection {
+                var cur = url
+                for (hop in 0..3) {
+                    val c = URL(cur).openConnection() as HttpURLConnection
+                    c.instanceFollowRedirects = false
+                    c.connectTimeout = 8000
+                    c.readTimeout = 20000
+                    c.setRequestProperty("User-Agent", USER_AGENT)
+                    c.setRequestProperty("Accept", "application/json, image/*;q=0.8, */*;q=0.5")
+                    val code = c.responseCode
+                    if (code in 300..399) {
+                        val loc = c.getHeaderField("Location")
+                        c.disconnect()
+                        if (loc == null) throw IOException("redirect without Location")
+                        val next = URL(URL(cur), loc).toString()
+                        if (!GuideLogic.isAllowedImageUrl(next)) throw IOException("redirect to a host that is not allowed")
+                        cur = next
+                        continue
+                    }
+                    if (code != 200) {
+                        c.disconnect()
+                        throw IOException("HTTP $code")
+                    }
+                    return c
+                }
+                throw IOException("too many redirects")
+            }
+
+            private fun httpGet(url: String, limit: Int): ByteArray {
+                val c = openOk(url)
+                try {
+                    if (c.contentLengthLong > limit) throw IOException("response too large")
+                    return readLimited(c.inputStream, limit.toLong())
+                } finally {
+                    c.disconnect()
+                }
+            }
+
+            private fun downloadToFile(url: String, dest: File) {
+                val c = openOk(url)
+                try {
+                    c.inputStream.use { input ->
+                        FileOutputStream(dest).use { out ->
+                            val buf = ByteArray(1 shl 15)
+                            var total = 0L
+                            while (true) {
+                                val n = input.read(buf)
+                                if (n < 0) break
+                                total += n
+                                if (total > MAX_POINTS_BYTES) throw IOException("point list too large")
+                                out.write(buf, 0, n)
+                            }
+                        }
+                    }
+                } finally {
+                    c.disconnect()
+                }
+            }
+
+            private fun readLimited(input: InputStream, limit: Long): ByteArray {
+                input.use {
+                    val out = java.io.ByteArrayOutputStream()
+                    val buf = ByteArray(1 shl 14)
+                    var total = 0L
+                    while (true) {
+                        val n = it.read(buf)
+                        if (n < 0) break
+                        total += n
+                        if (total > limit) throw IOException("response too large")
+                        out.write(buf, 0, n)
+                    }
+                    return out.toByteArray()
+                }
+            }
+        }
+        EOF_GHA
+
+        cat > "$D/GuideCard.kt" <<'EOF_GHA'
+        package com.example.genshinmap
+
+        import android.annotation.SuppressLint
+        import android.content.Context
+        import android.graphics.Color
+        import android.graphics.PixelFormat
+        import android.graphics.Typeface
+        import android.graphics.drawable.GradientDrawable
+        import android.os.Handler
+        import android.os.Looper
+        import android.text.TextUtils
+        import android.util.DisplayMetrics
+        import android.view.Gravity
+        import android.view.MotionEvent
+        import android.view.View
+        import android.view.WindowManager
+        import android.widget.ImageView
+        import android.widget.LinearLayout
+        import android.widget.TextView
+        import java.util.concurrent.Executors
+
+        /**
+         * "Ảnh hướng dẫn" card: a small floating window with the community screenshot + hint text of the
+         * pin nearest to the chosen target, like the PC app's guide card (Alt+H / Alt+N).
+         *
+         *  - tap the picture: small <-> large
+         *  - ‹ / ›: step through the other pins around the target
+         *  - ✕: close until the next target; drag the title bar to move it
+         */
+        class GuideCard(private val ctx: Context, private val wm: WindowManager) {
+            private companion object {
+                const val TAG = "GuideCard"
+                const val LANG = "vi-vn"
+                const val RADIUS = 30.0
+                const val MAX_CANDS = 8
+                const val AUTO_SKIP_TRIES = 4
+            }
+
+            private class Cand(val id: String, val dist: Double)
+
+            private val main = Handler(Looper.getMainLooper())
+            private val io = Executors.newSingleThreadExecutor()
+            private val density = ctx.resources.displayMetrics.density
+
+            @Volatile
+            private var token = 0
+            private var attached = false
+            private var large = false
+            private var cands: List<Cand> = emptyList()
+            private var idx = 0
+
+            private var root: LinearLayout? = null
+            private var params: WindowManager.LayoutParams? = null
+            private var titleTv: TextView? = null
+            private var imageIv: ImageView? = null
+            private var descTv: TextView? = null
+            private var statusTv: TextView? = null
+
+            private fun dp(v: Int): Int = (v * density).toInt()
+
+            val isShown: Boolean get() = attached
+
+            // ------------------------------------------------------------------ public API
+
+            /** Looks up the pins around ([lat], [lng]) and shows the best guide. Call on the main thread. */
+            fun showFor(lat: Double, lng: Double) {
+                val my = ++token
+                ensureAttached()
+                setStatus("Đang tìm ghim gần đích…")
+                showGuide(null)
+                updateTitle()
+                io.execute {
+                    val pts = GuideRepo.ensurePoints(ctx) { msg -> postIf(my) { setStatus(msg) } }
+                    if (my != token) return@execute
+                    if (pts == null) {
+                        postIf(my) { setStatus("Không tải được danh sách ghim — kiểm tra mạng rồi chọn lại đích") }
+                        return@execute
+                    }
+                    val found = GuideLogic.nearest(pts.xs, pts.ys, pts.size, lat, lng, RADIUS, MAX_CANDS)
+                    val list = found.map { i ->
+                        Cand(pts.ids[i], Math.hypot(pts.xs[i] - lng, pts.ys[i] - lat))
+                    }
+                    postIf(my) {
+                        cands = list
+                        idx = 0
+                        if (list.isEmpty()) {
+                            setStatus("Không có ghim nào trong ${RADIUS.toInt()} m quanh đích")
+                            updateTitle()
+                        } else {
+                            loadIndex(0, autoSkip = true)
+                        }
+                    }
+                }
+            }
+
+            fun hide() {
+                token++
+                val v = root
+                if (attached && v != null) {
+                    try {
+                        wm.removeView(v)
+                    } catch (_: Exception) {
+                    }
+                }
+                attached = false
+                imageIv?.setImageDrawable(null)
+            }
+
+            fun destroy() {
+                hide()
+                io.shutdownNow()
+                main.removeCallbacksAndMessages(null)
+            }
+
+            // ------------------------------------------------------------------ loading
+
+            private fun postIf(my: Int, block: () -> Unit) {
+                main.post { if (my == token && attached) block() }
+            }
+
+            /**
+             * Loads candidate [i]. With [autoSkip] (first load) it looks at up to a few of the nearest pins
+             * and prefers the first one that has a screenshot, then the first one with text.
+             */
+            private fun loadIndex(i: Int, autoSkip: Boolean) {
+                val my = ++token
+                idx = i
+                setStatus("Đang tải ghim ${i + 1}/${cands.size}…")
+                updateTitle()
+                val list = cands
+                io.execute {
+                    val limit = if (autoSkip) minOf(list.size - i, AUTO_SKIP_TRIES) else 1
+                    var first: GuideRepo.Guide? = null
+                    var best: GuideRepo.Guide? = null
+                    var bestIdx = i
+                    for (k in 0 until limit) {
+                        if (my != token) return@execute
+                        val g = GuideRepo.fetchGuide(list[i + k].id, LANG)
+                        if (k == 0) first = g
+                        if (g.bitmap != null) {
+                            best = g
+                            bestIdx = i + k
+                            break
+                        }
+                        if (best == null && g.desc.isNotEmpty()) {
+                            best = g
+                            bestIdx = i + k
+                        }
+                    }
+                    val g = best ?: first ?: return@execute
+                    val showIdx = if (best != null) bestIdx else i
+                    postIf(my) {
+                        idx = showIdx
+                        showGuide(g)
+                        updateTitle()
+                    }
+                }
+            }
+
+            private fun step(delta: Int) {
+                if (cands.size < 2) return
+                val n = (idx + delta + cands.size) % cands.size
+                loadIndex(n, autoSkip = false)
+            }
+
+            // ------------------------------------------------------------------ view
+
+            private fun setStatus(msg: String) {
+                statusTv?.apply {
+                    text = msg
+                    visibility = if (msg.isEmpty()) View.GONE else View.VISIBLE
+                }
+            }
+
+            private fun updateTitle() {
+                val n = cands.size
+                titleTv?.text = if (n == 0) {
+                    "Ảnh hướng dẫn"
+                } else {
+                    "Ảnh hướng dẫn  ${idx + 1}/$n · ${Math.round(cands[idx].dist)} m"
+                }
+            }
+
+            private fun showGuide(g: GuideRepo.Guide?) {
+                val iv = imageIv ?: return
+                val dv = descTv ?: return
+                if (g == null) {
+                    iv.setImageDrawable(null)
+                    iv.visibility = View.GONE
+                    dv.text = ""
+                    dv.visibility = View.GONE
+                    return
+                }
+                if (g.bitmap != null) {
+                    iv.setImageBitmap(g.bitmap)
+                    iv.visibility = View.VISIBLE
+                } else {
+                    iv.setImageDrawable(null)
+                    iv.visibility = View.GONE
+                }
+                val text = listOf(g.name, g.desc).filter { it.isNotEmpty() }.joinToString("\n")
+                dv.text = text
+                dv.visibility = if (text.isEmpty()) View.GONE else View.VISIBLE
+                setStatus(
+                    when {
+                        !g.ok -> "Không tải được ghim này"
+                        !g.hasContent -> "Ghim này chưa có ảnh hoặc mô tả"
+                        else -> ""
+                    }
+                )
+                applySize()
+            }
+
+            private fun build(): LinearLayout {
+                val col = LinearLayout(ctx).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding(dp(6), dp(4), dp(6), dp(6))
+                    background = GradientDrawable().apply {
+                        shape = GradientDrawable.RECTANGLE
+                        cornerRadius = dp(12).toFloat()
+                        setColor(Color.parseColor("#E61E2327"))
+                        setStroke(dp(1), Color.parseColor("#5538BDF8"))
+                    }
+                }
+
+                val header = LinearLayout(ctx).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                }
+                val title = TextView(ctx).apply {
+                    text = "Ảnh hướng dẫn"
+                    setTextColor(Color.WHITE)
+                    textSize = 12f
+                    typeface = Typeface.DEFAULT_BOLD
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                }
+                header.addView(title, LinearLayout.LayoutParams(0, dp(32), 1f))
+                header.addView(headerBtn("\u2039") { step(-1) }, LinearLayout.LayoutParams(dp(30), dp(32)))
+                header.addView(headerBtn("\u203A") { step(1) }, LinearLayout.LayoutParams(dp(30), dp(32)))
+                header.addView(headerBtn("\u2715") { hide() }, LinearLayout.LayoutParams(dp(30), dp(32)))
+                col.addView(header)
+
+                val status = TextView(ctx).apply {
+                    setTextColor(Color.parseColor("#B0BEC5"))
+                    textSize = 11f
+                    setPadding(dp(2), dp(2), dp(2), dp(2))
+                }
+                col.addView(status)
+
+                val img = ImageView(ctx).apply {
+                    scaleType = ImageView.ScaleType.FIT_CENTER
+                    adjustViewBounds = false
+                    visibility = View.GONE
+                    setBackgroundColor(Color.parseColor("#22000000"))
+                    setOnClickListener {
+                        large = !large
+                        applySize()
+                    }
+                }
+                col.addView(img, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(124)))
+
+                val desc = TextView(ctx).apply {
+                    setTextColor(Color.parseColor("#ECEFF1"))
+                    textSize = 11f
+                    setPadding(dp(2), dp(4), dp(2), 0)
+                    maxLines = 3
+                    ellipsize = TextUtils.TruncateAt.END
+                    visibility = View.GONE
+                    setOnClickListener {
+                        large = !large
+                        applySize()
+                    }
+                }
+                col.addView(desc)
+
+                attachDrag(header, col)
+                titleTv = title
+                statusTv = status
+                imageIv = img
+                descTv = desc
+                return col
+            }
+
+            private fun headerBtn(label: String, onClick: () -> Unit): TextView =
+                TextView(ctx).apply {
+                    text = label
+                    setTextColor(Color.WHITE)
+                    textSize = 17f
+                    gravity = Gravity.CENTER
+                    setOnClickListener { onClick() }
+                }
+
+            /** Applies the small / large size to the window, the picture and the text. */
+            private fun applySize() {
+                val v = root ?: return
+                val p = params ?: return
+                applySizeNoUpdate(p)
+                imageIv?.requestLayout()
+                clampPos(p)
+                if (attached) {
+                    try {
+                        wm.updateViewLayout(v, p)
+                    } catch (t: Throwable) {
+                        AppLog.e(TAG, "resize", t)
+                    }
+                }
+            }
+
+            private fun ensureAttached() {
+                if (attached) return
+                if (root == null) {
+                    val v = build()
+                    val (sw, _) = screenSize()
+                    val p = WindowManager.LayoutParams(
+                        dp(224), WindowManager.LayoutParams.WRAP_CONTENT,
+                        WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                        WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+                        PixelFormat.TRANSLUCENT
+                    ).apply {
+                        gravity = Gravity.TOP or Gravity.START
+                        x = if (Prefs.gx >= 0) Prefs.gx else (sw - dp(224) - dp(8))
+                        y = if (Prefs.gy >= 0) Prefs.gy else dp(72)
+                    }
+                    root = v
+                    params = p
+                }
+                val v = root ?: return
+                val p = params ?: return
+                applySizeNoUpdate(p)
+                clampPos(p)
+                try {
+                    wm.addView(v, p)
+                    attached = true
+                } catch (t: Throwable) {
+                    AppLog.e(TAG, "add", t)
+                }
+            }
+
+            private fun applySizeNoUpdate(p: WindowManager.LayoutParams) {
+                val (sw, _) = screenSize()
+                p.width = if (large) minOf(sw - dp(16), dp(440)) else dp(224)
+                imageIv?.layoutParams?.height = dp(if (large) 250 else 124)
+                descTv?.maxLines = if (large) 10 else 3
+            }
+
+            @Suppress("DEPRECATION")
+            private fun screenSize(): Pair<Int, Int> {
+                val dm = DisplayMetrics()
+                wm.defaultDisplay.getRealMetrics(dm)
+                return Pair(dm.widthPixels, dm.heightPixels)
+            }
+
+            private fun clampPos(p: WindowManager.LayoutParams) {
+                val (sw, sh) = screenSize()
+                val maxX = maxOf(0, sw - p.width)
+                val maxY = maxOf(0, sh - dp(48))
+                p.x = p.x.coerceIn(0, maxX)
+                p.y = p.y.coerceIn(0, maxY)
+            }
+
+            @SuppressLint("ClickableViewAccessibility")
+            private fun attachDrag(handle: View, target: View) {
+                var startX = 0
+                var startY = 0
+                var touchX = 0f
+                var touchY = 0f
+                handle.setOnTouchListener { _, e ->
+                    val p = params ?: return@setOnTouchListener false
+                    when (e.actionMasked) {
+                        MotionEvent.ACTION_DOWN -> {
+                            startX = p.x
+                            startY = p.y
+                            touchX = e.rawX
+                            touchY = e.rawY
+                        }
+                        MotionEvent.ACTION_MOVE -> {
+                            p.x = startX + (e.rawX - touchX).toInt()
+                            p.y = startY + (e.rawY - touchY).toInt()
+                            clampPos(p)
+                            if (attached) wm.updateViewLayout(target, p)
+                        }
+                        MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                            Prefs.gx = p.x
+                            Prefs.gy = p.y
+                        }
+                    }
+                    true
+                }
+            }
+        }
+        EOF_GHA
+
+    - name: Hook the card into OverlayService + Prefs
+      shell: bash
+      run: |
+        set -e
+        python3 - <<'PY'
+        import sys
+
+        D = "app/src/main/java/com/example/genshinmap/"
+
+
+        def patch(name, edits):
+            p = D + name
+            s = open(p, encoding="utf-8").read()
+            for old, new in edits:
+                assert s.count(old) == 1, (name, old[:60], s.count(old))
+                s = s.replace(old, new)
+            open(p, "w", encoding="utf-8").write(s)
+
+
+        if "GuideCard" in open(D + "OverlayService.kt", encoding="utf-8").read():
+            print("guide feature already applied, skipping")
+            sys.exit(0)
+
+        # ---- Prefs: guide switch + card position
+        p = D + "Prefs.kt"
+        s = open(p, encoding="utf-8").read()
+        add = """
+            /** "Ảnh hướng dẫn" card: show it for the chosen target (HUD 🖼 button toggles). */
+            var guideOn: Boolean
+                get() = sp.getBoolean("guide_on", true)
+                set(v) = sp.edit().putBoolean("guide_on", v).apply()
+
+            /** Guide card position in pixels; -1 = default spot. */
+            var gx: Int
+                get() = sp.getInt("gx", -1)
+                set(v) = sp.edit().putInt("gx", v).apply()
+
+            var gy: Int
+                get() = sp.getInt("gy", -1)
+                set(v) = sp.edit().putInt("gy", v).apply()
+        """
+        i = s.rindex("}")
+        open(p, "w", encoding="utf-8").write(s[:i].rstrip("\n") + "\n" + add + "}\n")
+
+        # ---- OverlayService: hooks + HUD button
+        patch("OverlayService.kt", [
+            ("    private var hudAttached = false\n",
+             "    private var hudAttached = false\n    private var guide: GuideCard? = null\n"),
+
+            ("    private fun hasTarget(): Boolean = tgtLat.isFinite() && tgtLng.isFinite()\n",
+             """    private fun hasTarget(): Boolean = tgtLat.isFinite() && tgtLng.isFinite()
+
+            private fun guideCard(): GuideCard = guide ?: GuideCard(this, wm).also { guide = it }
+
+            /** HUD 🖼 button: turn the guide-image card on/off for the current and future targets. */
+            private fun toggleGuide(btn: View) {
+                Prefs.guideOn = !Prefs.guideOn
+                btn.alpha = if (Prefs.guideOn) 1f else 0.4f
+                if (Prefs.guideOn) {
+                    if (hasTarget()) guideCard().showFor(tgtLat, tgtLng)
+                    toast("Ảnh hướng dẫn: BẬT")
+                } else {
+                    guide?.hide()
+                    toast("Ảnh hướng dẫn: TẮT")
+                }
+            }
+        """),
+
+            ("""        Prefs.target = String.format(Locale.US, "%.3f,%.3f", lat, lng)
+                showHud()
+                if (pushJs) pushTarget()""",
+             """        Prefs.target = String.format(Locale.US, "%.3f,%.3f", lat, lng)
+                showHud()
+                if (Prefs.guideOn) guideCard().showFor(lat, lng)
+                if (pushJs) pushTarget()"""),
+
+            ("""        Prefs.target = ""
+                hideHud()
+                pushTarget()""",
+             """        Prefs.target = ""
+                hideHud()
+                guide?.hide()
+                pushTarget()"""),
+
+            ("""        tgtLat = la
+                tgtLng = ln
+                showHud()
+            }""",
+             """        tgtLat = la
+                tgtLng = ln
+                showHud()
+                if (Prefs.guideOn) guideCard().showFor(la, ln)
+            }"""),
+
+            ("""        safeRemove(hudView)
+                hudAttached = false
+        """,
+             """        safeRemove(hudView)
+                hudAttached = false
+                guide?.destroy()
+                guide = null
+        """),
+
+            ("        val w = dp(168)\n        val h = dp(56)\n        val p = newParams(w, h)",
+             "        val w = dp(200)\n        val h = dp(56)\n        val p = newParams(w, h)"),
+
+            ("""        val closeTv = TextView(this).apply {
+                    text = "\\u2715"
+        """,
+             """        val guideTv = TextView(this).apply {
+                    text = "\\uD83D\\uDDBC"
+                    textSize = 16f
+                    gravity = Gravity.CENTER
+                    alpha = if (Prefs.guideOn) 1f else 0.4f
+                    setOnClickListener { toggleGuide(this) }
+                }
+                row.addView(guideTv, LinearLayout.LayoutParams(dp(32), dp(44)))
+
+                val closeTv = TextView(this).apply {
+                    text = "\\u2715"
+        """),
+        ])
+        print("guide feature applied")
+        PY
