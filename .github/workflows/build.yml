@@ -2655,10 +2655,10 @@ jobs:
                   followBtn = follow
                   val pick = icon("target", "#E6111827") { togglePick() }
                   listOf(follow, pick, icon("plus", "#E6111827") { zoomMap(1) }, icon("minus", "#E6111827") { zoomMap(-1) }).forEach {
-                      column.addView(it, LinearLayout.LayoutParams(dp(38), dp(38)).apply { bottomMargin = dp(6) })
+                      column.addView(it, LinearLayout.LayoutParams(dp(34), dp(34)).apply { bottomMargin = dp(4) })
                   }
                   body.addView(android.widget.ScrollView(this).apply { isVerticalScrollBarEnabled = false; addView(column) },
-                      at(wrap, wrap, Gravity.START or Gravity.TOP))
+                      at(wrap, wrap, Gravity.END or Gravity.TOP))
 
                   // Route pill, shown only while a route is loaded.
                   val pill = LinearLayout(this).apply {
@@ -3014,7 +3014,7 @@ jobs:
               // A far jump needs high confidence on 3 frames in a row (teleport).
               private fun gate(lat: Double, lng: Double, conf: Double): Boolean {
                   if (!(Math.hypot(lat - okLat, lng - okLng) < 40.0)) {
-                      if (conf < 0.75) { jumps = 0; return false }
+                      if (conf < 0.6) { jumps = 0; return false }
                       jumps = if (Math.hypot(lat - jumpLat, lng - jumpLng) < 40.0) jumps + 1 else 1
                       jumpLat = lat
                       jumpLng = lng
@@ -3048,7 +3048,7 @@ jobs:
                               hudLost("map $mapId")
                               return
                           }
-                          if (!gate(lat, lng, conf)) return
+                          if (!gate(lat, lng, conf)) { setTitleStatus("Đang xác định vị trí"); return }
                           setTitleStatus(String.format(Locale.US, "%s · %.0f%%", if (conf >= 0.8) "Định vị tốt" else "Định vị yếu", conf * 100))
                           val viewH = when {
                               !o.isNull("view_heading") -> o.optDouble("view_heading")
@@ -3075,7 +3075,7 @@ jobs:
                               }
                           }
                       } else {
-                          val txt = if (reason.isNotEmpty()) "$state · $reason" else state
+                          val txt = if (reason == "no_anchor") "Mở bản đồ game để định vị" else if (reason.isNotEmpty()) "$state · $reason" else state
                           setTitleStatus(txt)
                           hudLost("mất dấu")
                       }
@@ -5856,6 +5856,63 @@ jobs:
           }
 
           #[allow(clippy::too_many_arguments)]
+          /// Finds the cyan player arrow on the big map. Returns None unless exactly one blob has arrow size.
+          fn find_player_arrow(data: &[u8], fw: usize, fh: usize, stride: usize) -> Option<(f64, f64)> {
+              let (w, h) = (fw / 2, fh / 2);
+              let mut on = vec![false; w * h];
+              for y in h / 10..h * 9 / 10 {
+                  for x in w / 10..w * 9 / 10 {
+                      let i = y * 2 * stride + x * 8;
+                      on[y * w + x] = i + 2 < data.len() && data[i] < 40 && data[i + 1] > 185 && data[i + 2] > 235;
+                  }
+              }
+              let (lo, hi) = (h / 40, h / 16);
+              let mut found = None;
+              for start in 0..w * h {
+                  if !on[start] {
+                      continue;
+                  }
+                  on[start] = false;
+                  let mut stack = vec![start];
+                  let (mut n, mut x0, mut x1, mut y0, mut y1) = (0usize, w, 0, h, 0);
+                  while let Some(p) = stack.pop() {
+                      let (x, y) = (p % w, p / w);
+                      n += 1;
+                      (x0, x1, y0, y1) = (x0.min(x), x1.max(x), y0.min(y), y1.max(y));
+                      for q in [p - 1, p + 1, p - w, p + w] {
+                          if on[q] {
+                              on[q] = false;
+                              stack.push(q);
+                          }
+                      }
+                  }
+                  let (bw, bh) = (x1 - x0 + 1, y1 - y0 + 1);
+                  if bw >= lo && bw <= hi && bh >= lo && bh <= hi && n >= lo * lo / 2 {
+                      if found.is_some() {
+                          return None;
+                      }
+                      // Bounding box centre, converted back to frame pixels.
+                      found = Some(((x0 + x1 + 1) as f64, (y0 + y1 + 1) as f64));
+                  }
+              }
+              found
+          }
+
+          /// Big map registered: anchor the minimap tracker at the player arrow.
+          fn anchor_from_arrow(out: &str, data: &[u8], fw: usize, fh: usize, stride: usize, now: Option<f64>) {
+              let Ok(v) = serde_json::from_str::<Value>(out) else { return };
+              let t = &v["transform"];
+              let (Some("View"), Some(id), Some(s), Some(tx), Some(ty)) = (
+                  v["state"].as_str(), t["map_id"].as_i64(), t["scale"].as_f64(), t["tx"].as_f64(), t["ty"].as_f64(),
+              ) else {
+                  return;
+              };
+              let Some((px, py)) = find_player_arrow(data, fw, fh, stride) else { return };
+              if let Some(e) = ENGINE.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                  let _ = e.tracker.set_map_m_anchor(id as i32, tx + s * px, ty + s * py, false, None, "G", now);
+              }
+          }
+
           fn map_step_json(
               data: &[u8],
               fw: usize,
@@ -5939,7 +5996,8 @@ jobs:
                       let cursor = (cursor_x.is_finite() && cursor_y.is_finite() && cursor_x >= 0.0 && cursor_y >= 0.0)
                           .then_some((cursor_x, cursor_y));
                       let now = (now_s.is_finite() && now_s >= 0.0).then_some(now_s);
-                      map_step_json(
+                      let (fw, fh, st) = (frame_w.max(0) as usize, frame_h.max(0) as usize, row_stride.max(0) as usize);
+                      let out = map_step_json(
                           data,
                           frame_w.max(0) as usize,
                           frame_h.max(0) as usize,
@@ -5947,7 +6005,9 @@ jobs:
                           cursor,
                           map_fallback,
                           now,
-                      )
+                      );
+                      anchor_from_arrow(&out, data, fw, fh, st, now);
+                      out
                   }),
                   _ => json!({"state":"Error","reason":"not_a_direct_buffer"}).to_string(),
               };
