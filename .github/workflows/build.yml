@@ -2054,6 +2054,15 @@ jobs:
                   /** Injected into the HoYoLAB page: finds the Leaflet map and moves a player arrow on it. */
                   private val HELPER_JS = """
                       (function () {
+                        // Report the pin id whose detail the web map requests.
+                        if (!window.__ghaX) {
+                          window.__ghaX = 1;
+                          var seen = function (u) { var m = /point\/info\?.*point_id=(\d+)/.exec(String(u)); if (m && window.GhaNav) window.GhaNav.onPointInfo(m[1]); };
+                          var xo = XMLHttpRequest.prototype.open;
+                          XMLHttpRequest.prototype.open = function (a, u) { try { seen(u); } catch (e) {} return xo.apply(this, arguments); };
+                          var of = window.fetch;
+                          if (of) window.fetch = function (i) { try { seen((i && i.url) || i); } catch (e) {} return of.apply(this, arguments); };
+                        }
                         if (window.__gha) return;
                         var marker = null, bound = null, st = { lat: 0, lng: 0, h: 0, has: false };
                         var route = null, ridx = 0, rsvg = null;
@@ -2546,12 +2555,21 @@ jobs:
 
               // ---- panel ----
 
+              private var followBtn: Glyph? = null
+
+              private fun card(color: String, radiusDp: Int) = android.graphics.drawable.GradientDrawable().apply {
+                  setColor(Color.parseColor(color))
+                  cornerRadius = dp(radiusDp).toFloat()
+                  setStroke(dp(1), Color.parseColor("#22FFFFFF"))
+              }
+
+              private fun icon(kind: String, bg: String? = null, onClick: (() -> Unit)? = null) = Glyph(this, kind).apply {
+                  if (bg != null) background = card(bg, 19)
+                  if (onClick != null) setOnClickListener { onClick() }
+              }
+
               private fun buildPanel() {
-                  panelParams = newParams(dp(380), dp(280)).apply {
-                      // Keep the panel off the game's minimap (top-left corner of the screen).
-                      x = dp(190)
-                      y = dp(8)
-                  }
+                  panelParams = newParams(dp(380), dp(280)).apply { x = dp(190); y = dp(8) }
                   if (Prefs.pw > 0 && Prefs.ph > 0) {
                       panelParams.x = Prefs.px
                       panelParams.y = Prefs.py
@@ -2560,108 +2578,127 @@ jobs:
                   }
                   clampPanel()
                   alphaIndex = Prefs.alphaIdx.coerceIn(0, alphaSteps.size - 1)
-
+                  val full = ViewGroup.LayoutParams.MATCH_PARENT
+                  val wrap = ViewGroup.LayoutParams.WRAP_CONTENT
                   val root = LinearLayout(this).apply {
                       orientation = LinearLayout.VERTICAL
-                      setBackgroundColor(Color.parseColor("#202020"))
+                      background = card("#F2111827", 22)
+                      clipToOutline = true
                       alpha = alphaSteps[alphaIndex]
                   }
+                  val body = android.widget.FrameLayout(this)
+                  fun at(w: Int, h: Int, g: Int) = android.widget.FrameLayout.LayoutParams(w, h, g).apply { setMargins(dp(8), dp(8), dp(8), dp(8)) }
 
-                  // Row 1: drag grip + status + minimise + close. Always fits, whatever the panel width.
-                  val bar = LinearLayout(this).apply {
-                      orientation = LinearLayout.HORIZONTAL
-                      gravity = Gravity.CENTER_VERTICAL
-                      setBackgroundColor(Color.parseColor("#333333"))
+                  // Menu card: secondary actions with text labels.
+                  val menu = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      background = card("#F51F2937", 18)
+                      setPadding(dp(6), dp(6), dp(6), dp(6))
+                      visibility = View.GONE
+                      isClickable = true
                   }
-                  val grip = barButton("\u2630") { }
+                  val items = listOf<Triple<String, String, () -> Unit>>(
+                      Triple("text", "Cỡ chữ") { cycleUiWidth() },
+                      Triple("frame", "Cỡ khung") { cycleSize() },
+                      Triple("reload", "Tải lại") { web?.reload() },
+                      Triple("keyboard", "Bàn phím") { toggleKeyboard() },
+                      Triple("alpha", "Độ mờ") { cycleAlpha() },
+                      Triple("center", "Đích ở giữa") { pickAtCenter() }
+                  )
+                  items.chunked(3).forEach { line ->
+                      val row = LinearLayout(this)
+                      line.forEach { (kind, label, act) ->
+                          val cell = LinearLayout(this).apply {
+                              orientation = LinearLayout.VERTICAL
+                              gravity = Gravity.CENTER
+                              setOnClickListener { menu.visibility = View.GONE; act() }
+                          }
+                          cell.addView(icon(kind), LinearLayout.LayoutParams(dp(28), dp(28)))
+                          cell.addView(TextView(this).apply { text = label; textSize = 10f; setTextColor(Color.parseColor("#CBD5E1")) })
+                          row.addView(cell, LinearLayout.LayoutParams(dp(72), dp(52)))
+                      }
+                      menu.addView(row)
+                  }
+
+                  // Header: status dot, title, menu, minimise, close.
+                  val bar = LinearLayout(this).apply {
+                      gravity = Gravity.CENTER_VERTICAL
+                      setPadding(dp(8), 0, dp(6), 0)
+                  }
                   val title = TextView(this).apply {
-                      text = "  Genshin Map · chưa theo dõi"
+                      text = "●  Chưa theo dõi"
                       setTextColor(Color.WHITE)
-                      textSize = 12f
+                      textSize = 13f
+                      typeface = android.graphics.Typeface.DEFAULT_BOLD
                       maxLines = 1
                       ellipsize = TextUtils.TruncateAt.END
                       gravity = Gravity.CENTER_VERTICAL
+                      setPadding(dp(8), 0, 0, 0)
                   }
                   titleView = title
-                  bar.addView(grip)
-                  bar.addView(title, LinearLayout.LayoutParams(0, dp(BAR_H_DP), 1f))
-                  bar.addView(barButton("\u2013") { minimize() })
-                  bar.addView(barButton("\u2715") { stopSelf() })
-                  root.addView(bar, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(BAR_H_DP)))
-
-                  // Row 2: tools (scrolls sideways when the panel is narrow).
-                  val tools = LinearLayout(this).apply {
-                      orientation = LinearLayout.HORIZONTAL
-                      gravity = Gravity.CENTER_VERTICAL
-                  }
-                  tools.addView(barButton("\u25CE") { toggleFollow() })
-                  tools.addView(barButton("+") { zoomMap(1) })
-                  tools.addView(barButton("\u2212") { zoomMap(-1) })
-                  tools.addView(barButton("UI") { cycleUiWidth() })
-                  tools.addView(barButton("\u25A1") { cycleSize() })
-                  tools.addView(barButton("\u21BB") { web?.reload() })
-                  tools.addView(barButton("\u2328") { toggleKeyboard() })
-                  tools.addView(barButton("\u25D0") { cycleAlpha() })
-                  tools.addView(barButton("\uD83C\uDFAF") { togglePick() }.also { b -> b.setOnLongClickListener { pickAtCenter(); true } })
-                  tools.addView(barButton("\u25C0") { routeStep(-1) })
-                  val rl = TextView(this).apply {
-                      text = "\u2013"
-                      setTextColor(Color.WHITE)
-                      textSize = 12f
-                      gravity = Gravity.CENTER
-                      layoutParams = LinearLayout.LayoutParams(dp(48), dp(BAR_H_DP))
-                      setOnClickListener { routeStep(0) }
-                  }
-                  routeLabel = rl
-                  tools.addView(rl)
-                  tools.addView(barButton("\u25B6") { routeStep(1) })
-                  val toolScroll = HorizontalScrollView(this).apply {
-                      isHorizontalScrollBarEnabled = false
-                      overScrollMode = View.OVER_SCROLL_NEVER
-                      isFillViewport = true
-                      setBackgroundColor(Color.parseColor("#2A2A2A"))
-                      addView(tools)
-                  }
-                  root.addView(toolScroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(BAR_H_DP)))
+                  bar.addView(title, LinearLayout.LayoutParams(0, dp(44), 1f))
+                  listOf(
+                      icon("more") { menu.visibility = if (menu.visibility == View.GONE) View.VISIBLE else View.GONE },
+                      icon("min") { minimize() },
+                      icon("close") { stopSelf() }
+                  ).forEach { bar.addView(it, LinearLayout.LayoutParams(dp(38), dp(38))) }
+                  root.addView(bar, LinearLayout.LayoutParams(full, dp(44)))
 
                   val webView = createWebView()
                   web = webView
-                  root.addView(
-                      webView,
-                      LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
-                  )
+                  body.addView(webView, android.widget.FrameLayout.LayoutParams(full, full))
 
-                  // Footer: resize grips on both bottom corners (below the page, so they never cover map buttons).
-                  val footer = LinearLayout(this).apply {
-                      orientation = LinearLayout.HORIZONTAL
-                      gravity = Gravity.CENTER_VERTICAL
-                      setBackgroundColor(Color.parseColor("#333333"))
+                  // Floating buttons on the left (the web map keeps its own on the right).
+                  val column = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+                  val follow = icon("follow", "#E6111827") { toggleFollow() }
+                  follow.on = Prefs.follow
+                  followBtn = follow
+                  val pick = icon("target", "#E6111827") { togglePick() }
+                  listOf(follow, pick, icon("plus", "#E6111827") { zoomMap(1) }, icon("minus", "#E6111827") { zoomMap(-1) }).forEach {
+                      column.addView(it, LinearLayout.LayoutParams(dp(38), dp(38)).apply { bottomMargin = dp(6) })
                   }
-                  val gripL = gripView("\u25E3")
-                  val mid = View(this)
-                  val gripR = gripView("\u25E2")
-                  footer.addView(gripL, LinearLayout.LayoutParams(dp(56), dp(FOOT_H_DP)))
-                  footer.addView(mid, LinearLayout.LayoutParams(0, dp(FOOT_H_DP), 1f))
-                  footer.addView(gripR, LinearLayout.LayoutParams(dp(56), dp(FOOT_H_DP)))
-                  root.addView(footer, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(FOOT_H_DP)))
+                  body.addView(android.widget.ScrollView(this).apply { isVerticalScrollBarEnabled = false; addView(column) },
+                      at(wrap, wrap, Gravity.START or Gravity.TOP))
+
+                  // Route pill, shown only while a route is loaded.
+                  val pill = LinearLayout(this).apply {
+                      gravity = Gravity.CENTER_VERTICAL
+                      background = card("#E6111827", 19)
+                      visibility = View.GONE
+                  }
+                  val rl = TextView(this).apply {
+                      setTextColor(Color.WHITE)
+                      textSize = 12f
+                      gravity = Gravity.CENTER
+                      setOnClickListener { routeStep(0) }
+                  }
+                  routeLabel = rl
+                  pill.addView(icon("prev") { routeStep(-1) }, LinearLayout.LayoutParams(dp(38), dp(38)))
+                  pill.addView(rl, LinearLayout.LayoutParams(dp(52), dp(38)))
+                  pill.addView(icon("next") { routeStep(1) }, LinearLayout.LayoutParams(dp(38), dp(38)))
+                  body.addView(pill, at(wrap, wrap, Gravity.TOP or Gravity.CENTER_HORIZONTAL))
+                  body.addView(menu, at(wrap, wrap, Gravity.TOP or Gravity.END))
+                  root.addView(body, LinearLayout.LayoutParams(full, 0, 1f))
+
+                  // Footer: drag handle and two resize corners.
+                  val footer = LinearLayout(this)
+                  val gripL = icon("gripL")
+                  val mid = icon("handle")
+                  val gripR = icon("gripR")
+                  footer.addView(gripL, LinearLayout.LayoutParams(dp(48), dp(24)))
+                  footer.addView(mid, LinearLayout.LayoutParams(0, dp(24), 1f))
+                  footer.addView(gripR, LinearLayout.LayoutParams(dp(48), dp(24)))
+                  root.addView(footer, LinearLayout.LayoutParams(full, dp(24)))
 
                   root.setOnTouchListener { _, e ->
                       if (e.action == MotionEvent.ACTION_OUTSIDE && keyboardMode) setKeyboardMode(false)
                       false
                   }
-                  attachDrag(grip, panelParams, root, onTap = null)
                   attachDrag(title, panelParams, root, onTap = null)
                   attachDrag(mid, panelParams, root, onTap = null)
                   attachResize(gripR, root, fromLeft = false)
                   attachResize(gripL, root, fromLeft = true)
                   panel = root
-              }
-
-              private fun gripView(glyph: String): TextView = TextView(this).apply {
-                  text = glyph
-                  setTextColor(Color.WHITE)
-                  textSize = 15f
-                  gravity = Gravity.CENTER
               }
 
               private fun buildBubble() {
@@ -2714,18 +2751,6 @@ jobs:
                   w.loadUrl(MAP_URL)
                   return w
               }
-
-              private fun barButton(label: String, widthDp: Int = 40, onClick: () -> Unit): TextView =
-                  TextView(this).apply {
-                      text = label
-                      setTextColor(Color.WHITE)
-                      textSize = 16f
-                      gravity = Gravity.CENTER
-                      layoutParams = LinearLayout.LayoutParams(dp(widthDp), dp(BAR_H_DP))
-                      setOnClickListener { onClick() }
-                  }
-
-              // ---- touch handling ----
 
               private fun attachDrag(
                   handle: View,
@@ -2972,14 +2997,39 @@ jobs:
 
               private fun setTitleStatus(line: String) {
                   lastStatusLine = line
-                  val f = if (Prefs.follow) "◎" else "○"
-                  titleView?.text = "  $f $line"
+                  followBtn?.on = Prefs.follow
+                  val dot = if ("tốt" in line || "đã định vị" in line) "#4ADE80" else if ("yếu" in line || "đang kéo" in line) "#FBBF24" else "#64748B"
+                  titleView?.text = android.text.SpannableString("●  " + line).apply {
+                      setSpan(android.text.style.ForegroundColorSpan(Color.parseColor(dot)), 0, 1, 0)
+                  }
               }
 
+              // Last trusted player position; the blue dot and the HUD both use it.
+              private var okLat = Double.NaN
+              private var okLng = Double.NaN
+              private var jumpLat = Double.NaN
+              private var jumpLng = Double.NaN
+              private var jumps = 0
+
+              // A far jump needs high confidence on 3 frames in a row (teleport).
+              private fun gate(lat: Double, lng: Double, conf: Double): Boolean {
+                  if (!(Math.hypot(lat - okLat, lng - okLng) < 40.0)) {
+                      if (conf < 0.75) { jumps = 0; return false }
+                      jumps = if (Math.hypot(lat - jumpLat, lng - jumpLng) < 40.0) jumps + 1 else 1
+                      jumpLat = lat
+                      jumpLng = lng
+                      if (jumps < 3) return false
+                  }
+                  jumps = 0
+                  okLat = lat
+                  okLng = lng
+                  return true
+              }
               private fun applyPose(json: String) {
                   try {
                       val o = JSONObject(json)
                       val state = o.optString("state", "?")
+                      if (mapMode) return
                       val reason = if (o.isNull("reason")) "" else o.optString("reason", "")
                       val conf = o.optDouble("confidence", 0.0)
                       val hasPos = !o.isNull("lat") && !o.isNull("lng")
@@ -2998,7 +3048,8 @@ jobs:
                               hudLost("map $mapId")
                               return
                           }
-                          setTitleStatus(String.format(Locale.US, "%.0f%%  %.0f, %.0f", conf * 100, lng, lat))
+                          if (!gate(lat, lng, conf)) return
+                          setTitleStatus(String.format(Locale.US, "%s · %.0f%%", if (conf >= 0.8) "Định vị tốt" else "Định vị yếu", conf * 100))
                           val viewH = when {
                               !o.isNull("view_heading") -> o.optDouble("view_heading")
                               !o.isNull("camera_heading") -> o.optDouble("camera_heading")
@@ -3042,6 +3093,9 @@ jobs:
               private fun applyMode(m: String) {
                   mapMode = m == TrackerBus.MODE_MAP
                   if (mapMode) ovIdle() else ovDetach()
+                  arrowInit = false
+                  smDist = Double.NaN
+                  if (mapMode && okLat.isFinite()) updateHud(okLat, okLng, 0.0)
                   viewTx = Double.NaN
                   viewTy = Double.NaN
                   viewScale = Double.NaN
@@ -3391,12 +3445,14 @@ jobs:
                       val o = JSONObject(res)
                       if (!o.optBoolean("ok", false)) {
                           routeLabel?.text = "\u2013"
+                          (routeLabel?.parent as? View)?.visibility = View.GONE
                           return
                       }
                       val idx = o.optInt("idx")
                       val n = o.optInt("count")
                       Prefs.routeIdx = idx
                       routeLabel?.text = "" + (idx + 1) + "/" + n
+                      (routeLabel?.parent as? View)?.visibility = View.VISIBLE
                       if (announce) toast("Chặng " + (idx + 1) + "/" + n + ": " + o.optString("name") + note)
                   } catch (t: Throwable) {
                       AppLog.e(TAG, "routeInfo", t)
@@ -3456,6 +3512,13 @@ jobs:
               /** Called from the page (background thread) when the user taps the map in pick mode. */
               inner class NavBridge {
                   @JavascriptInterface
+                  fun onPointInfo(id: String) {
+                      mainHandler.post {
+                          GuideCard.pickedId = id
+                          if (Prefs.guideOn && hasTarget()) guideCard().showFor(tgtLat, tgtLng)
+                      }
+                  }
+                  @JavascriptInterface
                   fun onTarget(lat: Double, lng: Double) {
                       mainHandler.post { setTarget(lat, lng, false) }
                   }
@@ -3479,6 +3542,7 @@ jobs:
                   Prefs.target = String.format(Locale.US, "%.3f,%.3f", lat, lng)
                   showHud()
                   if (pushJs) pushTarget()
+                  if (mapMode && okLat.isFinite()) updateHud(okLat, okLng, 0.0)
                   AppLog.d(TAG, "target=" + Prefs.target)
               }
 
@@ -3703,6 +3767,58 @@ jobs:
                   try {
                       wm.removeView(v)
                   } catch (_: Exception) {
+                  }
+              }
+          }
+
+          /** Line icon on a 24x24 grid: "x,y x,y" polyline, "c x y r" ring, "d x y r" dot; parts split by ';'. */
+          private class Glyph(ctx: android.content.Context, private val kind: String) : View(ctx) {
+              var on = false
+                  set(v) { field = v; invalidate() }
+              private val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+                  strokeWidth = 2f
+                  strokeCap = android.graphics.Paint.Cap.ROUND
+                  strokeJoin = android.graphics.Paint.Join.ROUND
+              }
+
+              override fun onDraw(canvas: android.graphics.Canvas) {
+                  val shapes = when (kind) {
+                      "follow" -> "c 12 12 6;d 12 12 2;12,2 12,5;12,19 12,22;2,12 5,12;19,12 22,12"
+                      "target" -> "6,21 6,4 18,7 6,12"
+                      "plus" -> "12,6 12,18;6,12 18,12"
+                      "minus", "min" -> "6,12 18,12"
+                      "close" -> "7,7 17,17;17,7 7,17"
+                      "more" -> "d 5 12 2;d 12 12 2;d 19 12 2"
+                      "prev" -> "14,6 8,12 14,18"
+                      "next" -> "10,6 16,12 10,18"
+                      "text" -> "3,19 9,5 15,19;5,15 13,15;17,12 22,12;19.5,12 19.5,19"
+                      "frame" -> "4,9 4,4 9,4;15,4 20,4 20,9;20,15 20,20 15,20;9,20 4,20 4,15"
+                      "reload" -> "19,8 16,5 8,5 5,9 5,15 8,19 16,19 19,15;19,4 19,8 15,8"
+                      "keyboard" -> "3,6 21,6 21,18 3,18 3,6;7,10 8,10;11,10 13,10;16,10 17,10;8,14 16,14"
+                      "alpha" -> "c 12 12 8;12,4 12,20;15,6 15,18;18,9 18,15"
+                      "center" -> "c 12 12 8;d 12 12 3"
+                      "gripL" -> "8,9 8,16 15,16"
+                      "gripR" -> "16,9 16,16 9,16"
+                      else -> "4,12 20,12"
+                  }
+                  val s = minOf(width, height) / 24f * if (background != null) 0.75f else 0.85f
+                  canvas.translate(width / 2f - 12 * s, height / 2f - 12 * s)
+                  canvas.scale(s, s)
+                  paint.color = Color.parseColor(if (on) "#38BDF8" else "#E5E7EB")
+                  for (part in shapes.split(';')) {
+                      val t = part.split(' ')
+                      if (t[0] == "c" || t[0] == "d") {
+                          paint.style = if (t[0] == "c") android.graphics.Paint.Style.STROKE else android.graphics.Paint.Style.FILL
+                          canvas.drawCircle(t[1].toFloat(), t[2].toFloat(), t[3].toFloat(), paint)
+                      } else {
+                          paint.style = android.graphics.Paint.Style.STROKE
+                          val path = android.graphics.Path()
+                          t.forEachIndexed { i, p ->
+                              val (x, y) = p.split(',').map { it.toFloat() }
+                              if (i == 0) path.moveTo(x, y) else path.lineTo(x, y)
+                          }
+                          canvas.drawPath(path, paint)
+                      }
                   }
               }
           }
