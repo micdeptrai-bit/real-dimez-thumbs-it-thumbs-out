@@ -3514,7 +3514,7 @@ jobs:
                   @JavascriptInterface
                   fun onPointInfo(id: String) {
                       mainHandler.post {
-                          GuideCard.pickedId = id
+                          pickedId = id
                           if (Prefs.guideOn && hasTarget()) guideCard().showFor(tgtLat, tgtLng)
                       }
                   }
