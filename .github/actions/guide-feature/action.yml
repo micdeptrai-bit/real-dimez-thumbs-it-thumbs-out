@@ -581,14 +581,15 @@ runs:
          *  - ‹ / ›: step through the other pins around the target
          *  - ✕: close until the next target; drag the title bar to move it
          */
+        // Pin id last opened on the web map; preferred when it is near the target.
+        @Volatile internal var pickedId: String? = null
+
         class GuideCard(private val ctx: Context, private val wm: WindowManager) {
             private companion object {
                 const val TAG = "GuideCard"
                 const val LANG = "vi-vn"
                 const val RADIUS = 30.0
                 const val MAX_CANDS = 8
-                // Pin id last opened on the web map; preferred when it is near the target.
-                @Volatile var pickedId: String? = null
                 const val PICK_RADIUS = 150.0
                 const val AUTO_SKIP_TRIES = 4
             }
